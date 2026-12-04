@@ -6,15 +6,28 @@ Live link: https://alexgp32.github.io/BlackSeaAIS/
 
 ## Description
 
-A C# application that connects to the AIS stream from aisstream.io, tracks ships in the Black Sea in real-time, and saves their current positions and movement history into a Postgres database. It includes a live interactive map that displays ships directly in the browser. Incoming positions are continuously validated using geographic boundaries and speed heuristics to detect GPS spoofing and physically impossible movements.
+A C# / .NET 9 application that connects to the AIS stream from aisstream.io, tracks ships in the Black Sea in real-time, and saves their current positions and movement history into a Postgres database. It includes a live interactive map that displays ships directly in the browser. Incoming positions are continuously validated using geographic boundaries and kinematic speed heuristics to detect GPS spoofing and physically impossible movements.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    AIS["aisstream.io (WebSocket)"] --> Worker["AisIngestionWorker<br/>(.NET 9 BackgroundService)"]
+    Worker --> Client["AiStreamClient<br/>(Reconnect + Framing)"]
+    Client --> Geo["GeoValidationService<br/>(NetTopologySuite + Safe Zones)"]
+    Client --> Kin["DatabaseService + GeoMath<br/>(Haversine Speed Heuristic)"]
+    Geo --> DB[("PostgreSQL 17 / Supabase<br/>ships & position_history")]
+    Kin --> DB
+    DB --> Map["index.html<br/>(Leaflet + MarkerCluster)"]
+```
 
 ## Technologies
 
 **Backend**
 
-- C# / .NET 9
-- Npgsql
-- WebSocket
+- C# / .NET 9 (`Microsoft.Extensions.Hosting`, `BackgroundService`)
+- Npgsql (`NpgsqlDataSource` connection pooling)
+- WebSocket (`ClientWebSocket`)
 - NetTopologySuite
 
 **Testing**
@@ -24,7 +37,7 @@ A C# application that connects to the AIS stream from aisstream.io, tracks ships
 
 **Database**
 
-- Postgres / Supabase
+- Postgres 17 / Supabase
 
 **Frontend**
 
@@ -34,32 +47,58 @@ A C# application that connects to the AIS stream from aisstream.io, tracks ships
 
 **Deployment**
 
-- GitHub Actions (CI/CD pipeline)
-- Linux (Ubuntu) & systemd daemon services
+- Docker & Docker Compose (multi-stage build, non-root runtime)
+- GitHub Actions (CI/CD pipeline: automated tests & GHCR image)
 
 ## Project Structure
 
 ```
-BlackSeaAIProject/
+BlackSeaAIS/
+├── .github/workflows/    # CI/CD workflows (tests & Docker)
 ├── BlackSeaAIS.sln
-├── BlackSeaAIS/          # Main application
-└── BlackSeaAIS.Tests/    # Unit tests
+├── BlackSeaAIS/          # Main .NET 9 worker application
+├── BlackSeaAIS.Tests/    # Unit tests (xUnit + Moq)
+├── db/                   # PostgreSQL schema & indexes (init.sql)
+├── Dockerfile
+├── docker-compose.yml
+└── index.html            # Live map frontend
 ```
 
-| File / Folder              | Role                                                                                     |
-| -------------------------- | ---------------------------------------------------------------------------------------- |
-| `Program.cs`               | Handles connection and the reconnection loop                                             |
-| `AiStreamClient.cs`        | WebSocket connection, subscription, receiving AIS messages                               |
-| `DatabaseService.cs`       | Upsert into `ships` and insert into `position_history`                                   |
-| `GeoValidationService.cs`  | Validates if a position falls on land (possible GPS spoofing)                            |
-| `IGeoValidationService.cs` | Validation service interface (allows mocking in tests)                                   |
-| `AisModels.cs`             | Classes mirroring the structure of incoming JSON messages                                |
-| `Data/`                    | GeoJSON files (`land_polygons.geojson` & `safe_zones.geojson`) for geospatial validation |
-| `index.html`               | Live map of ships, read directly from Supabase                                           |
-| `css/`, `js/`              | Leaflet and Supabase libraries, used locally by `index.html`                             |
-| `BlackSeaAIS.Tests/`       | Unit testing project (xUnit + Moq)                                                       |
+| File / Folder              | Role                                                                                          |
+| -------------------------- | --------------------------------------------------------------------------------------------- |
+| `Program.cs`               | Configures Generic Host, DI container, `NpgsqlDataSource`, and `AisIngestionWorker`           |
+| `AisIngestionWorker.cs`    | `BackgroundService` managing the WebSocket lifecycle, reconnection loop, and graceful shutdown|
+| `AiStreamClient.cs`        | WebSocket connection, subscription, frame assembly, and AIS message deserialization           |
+| `DatabaseService.cs`       | Hybrid plausibility validation, upsert into `ships`, and insert into `position_history`       |
+| `GeoValidationService.cs`  | Validates if a position falls on land (possible GPS spoofing) with safe-zone overrides        |
+| `IGeoValidationService.cs` | Validation service interface (allows mocking in tests)                                        |
+| `Geomath.cs`               | Haversine great-circle distance and speed (knots) calculations                                |
+| `AisModels.cs`             | Classes mirroring the structure of incoming JSON messages                                     |
+| `Data/`                    | GeoJSON files (`black_sea_land.geojson` & `safe_zones.geojson`) for geospatial validation     |
+| `db/init.sql`              | Database schema (`ships`, `position_history`) and composite index                             |
+| `index.html`               | Live map of ships, read directly from Supabase                                                |
+| `css/`, `js/`              | Leaflet and Supabase libraries, used locally by `index.html`                                  |
+| `BlackSeaAIS.Tests/`       | Unit testing project (xUnit + Moq)                                                            |
 
-## Running — Backend
+## Quick Start (Docker Compose)
+
+The fastest way to run the backend and a local PostgreSQL 17 database:
+
+1. Create a `.env` file next to `docker-compose.yml` with your [aisstream.io](https://aisstream.io) API key:
+
+   ```env
+   AISSTREAM_API_KEY=your_api_key_here
+   ```
+
+2. Start the stack:
+
+   ```bash
+   docker compose up --build
+   ```
+
+PostgreSQL is initialized automatically using [`db/init.sql`](db/init.sql).
+
+## Running Manually — Backend (Supabase / Postgres)
 
 ### 1. aisstream.io API Key
 
@@ -119,6 +158,7 @@ Unit tests cover:
 
 - **`GeoValidationService`**: land detection, using a synthetic polygon instead of the real GeoJSON file (interior, exterior, boundary threshold, lat/lon order, empty polygon list). It also tests the safe zones override logic.
 - **`DatabaseServiceTests`**: plausibility logic, with `IGeoValidationService` replaced by a mock (Moq)
+- **`GeoMathTests`**: Haversine distance and speed calculations in knots
 - **`AisMessageTests`**: AIS message deserialization
 
 The SQL operations in `UpsertShip` and `InsertHistory` are not covered by unit tests, as they require a real Postgres instance.
