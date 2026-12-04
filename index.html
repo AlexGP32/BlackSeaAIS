@@ -44,13 +44,20 @@
         // Break polylines if time gap exceeds 15m to prevent false land-crossing lines during signal loss
         const ROUTE_MAX_GAP_MS = 15 * 60 * 1000; 
 
+        // Escapes untrusted strings (e.g. AIS ship names) before inserting into HTML popups
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text ?? '';
+            return div.innerHTML;
+        }
+
         // Fetches and bulk-renders active ships
         function UpdateShips() {
             const now = Date.now();
             const since = new Date(now - SHIP_MAX_AGE_MS).toISOString();
 
             supabaseClient.from("ships")
-                .select("last_latitude, last_longitude, ship_name, mmsi, true_heading, is_plausible, last_update")
+                .select("last_latitude, last_longitude, ship_name, mmsi, true_heading, cog, is_plausible, last_update")
                 .gte("last_update", since)
                 .then((result) => {
                     if (result.error) {
@@ -65,18 +72,25 @@
                         const isLive = (now - new Date(ship.last_update).getTime()) <= SHIP_LIVE_MS;
                         const opacity = isLive ? 1 : 0.35;
 
+                        // AIS 511 means "heading not available"; fall back to course over ground (COG)
+                        const hasHeading = ship.true_heading !== null && ship.true_heading !== undefined && ship.true_heading !== 511;
+                        const rotation = hasHeading ? ship.true_heading : (ship.cog ?? 0);
+                        const headingLabel = hasHeading ? `${ship.true_heading}°` : 'N/A';
+
                         // Visual flag for anomalous positions
                         const warningicon = ship.is_plausible ? '' : '<span style="position: absolute; top: -6px; left: -12px; right: -6px; font-size: 15px; pointer-events: none" title="Suspicious position">⚠️</span>';
 
                         const rotatedIcon = L.divIcon({
-                            html: `<div style="position: relative;"> ${warningicon} <img src="pngs/boat.png" style="width: 50px; height: 50px; opacity: ${opacity}; transform: rotate(${ship.true_heading}deg);" /></div>`,
+                            html: `<div style="position: relative;"> ${warningicon} <img src="pngs/boat.png" style="width: 50px; height: 50px; opacity: ${opacity}; transform: rotate(${rotation}deg);" /></div>`,
                             iconSize: [50, 50],
                             iconAnchor: [25, 25],
                             className: 'ship-icon'
                         });
 
+                        const safeName = escapeHtml(ship.ship_name);
+                        const mmsi = Number(ship.mmsi);
                         const marker = L.marker([ship.last_latitude, ship.last_longitude], { icon: rotatedIcon })
-                            .bindPopup(`Name: ${ship.ship_name}<br>MMSI: ${ship.mmsi}<br>Heading: ${ship.true_heading}<br>Last seen: ${new Date(ship.last_update).toLocaleString()}<br><button onclick="ShowRoute(${ship.mmsi})">Show route</button>`);
+                            .bindPopup(`Name: ${safeName}<br>MMSI: ${mmsi}<br>Heading: ${headingLabel}<br>Last seen: ${new Date(ship.last_update).toLocaleString()}<br><button onclick="ShowRoute(${mmsi})">Show route</button>`);
                         
                         newMarkers.push(marker);
                     });
