@@ -82,52 +82,45 @@ public class DatabaseService
         await InsertHistory(meta, pr, time, isPlausible, ct);
     }
 
-    // Updates live ship state. 
-    // Implausible updates only flag the anomaly without mutating the last known good coordinates.
+    // Updates live ship state.
+    // Implausible updates only flag the anomaly without mutating existing good coordinates,
+    // while still inserting unseen ships so position_history FK constraints are always satisfied.
     public async Task UpsertShip(MetaData meta, PositionReport pr, DateTime time, bool isPlausible, CancellationToken ct = default)
     {
         var updated = AsUtc(time);
 
-        if (isPlausible)
-        {
-            await using var cmd = _dataSource.CreateCommand(@"
-                INSERT INTO ships (mmsi, ship_name, last_latitude, last_longitude, sog, cog, true_heading, navigational_status, last_update, is_plausible)
-                VALUES (@mmsi, @name, @lat, @lon, @sog, @cog, @heading, @navstatus, @updated, @is_plausible)
-                ON CONFLICT (mmsi)
-                DO UPDATE SET
-                    ship_name = EXCLUDED.ship_name,
-                    last_latitude = EXCLUDED.last_latitude,
-                    last_longitude = EXCLUDED.last_longitude,
-                    sog = EXCLUDED.sog,
-                    cog = EXCLUDED.cog,
-                    true_heading = EXCLUDED.true_heading,
-                    navigational_status = EXCLUDED.navigational_status,
-                    last_update = EXCLUDED.last_update,
-                    is_plausible = EXCLUDED.is_plausible;");
+        string updateClause = isPlausible
+            ? @"ship_name = EXCLUDED.ship_name,
+                last_latitude = EXCLUDED.last_latitude,
+                last_longitude = EXCLUDED.last_longitude,
+                sog = EXCLUDED.sog,
+                cog = EXCLUDED.cog,
+                true_heading = EXCLUDED.true_heading,
+                navigational_status = EXCLUDED.navigational_status,
+                last_update = EXCLUDED.last_update,
+                is_plausible = EXCLUDED.is_plausible"
+            : @"is_plausible = EXCLUDED.is_plausible,
+                last_update = EXCLUDED.last_update";
 
-            cmd.Parameters.AddWithValue("mmsi", meta.MMSI);
-            cmd.Parameters.AddWithValue("name", meta.ShipName?.Trim() ?? "");
-            cmd.Parameters.AddWithValue("lat", pr.Latitude);
-            cmd.Parameters.AddWithValue("lon", pr.Longitude);
-            cmd.Parameters.AddWithValue("sog", pr.Sog);
-            cmd.Parameters.AddWithValue("cog", pr.Cog);
-            cmd.Parameters.AddWithValue("heading", pr.TrueHeading);
-            cmd.Parameters.AddWithValue("navstatus", pr.NavigationalStatus);
-            cmd.Parameters.AddWithValue("updated", updated);
-            cmd.Parameters.AddWithValue("is_plausible", isPlausible);
+        await using var cmd = _dataSource.CreateCommand($@"
+            INSERT INTO ships (mmsi, ship_name, last_latitude, last_longitude, sog, cog, true_heading, navigational_status, last_update, is_plausible)
+            VALUES (@mmsi, @name, @lat, @lon, @sog, @cog, @heading, @navstatus, @updated, @is_plausible)
+            ON CONFLICT (mmsi)
+            DO UPDATE SET
+                {updateClause};");
 
-            await cmd.ExecuteNonQueryAsync(ct);
-        }
-        else
-        {
-            await using var cmd = _dataSource.CreateCommand(
-                "UPDATE ships SET is_plausible = @is_plausible, last_update = @updated WHERE mmsi = @mmsi;");
-            cmd.Parameters.AddWithValue("mmsi", meta.MMSI);
-            cmd.Parameters.AddWithValue("is_plausible", isPlausible);
-            cmd.Parameters.AddWithValue("updated", updated);
+        cmd.Parameters.AddWithValue("mmsi", meta.MMSI);
+        cmd.Parameters.AddWithValue("name", meta.ShipName?.Trim() ?? "");
+        cmd.Parameters.AddWithValue("lat", pr.Latitude);
+        cmd.Parameters.AddWithValue("lon", pr.Longitude);
+        cmd.Parameters.AddWithValue("sog", pr.Sog);
+        cmd.Parameters.AddWithValue("cog", pr.Cog);
+        cmd.Parameters.AddWithValue("heading", pr.TrueHeading);
+        cmd.Parameters.AddWithValue("navstatus", pr.NavigationalStatus);
+        cmd.Parameters.AddWithValue("updated", updated);
+        cmd.Parameters.AddWithValue("is_plausible", isPlausible);
 
-            await cmd.ExecuteNonQueryAsync(ct);
-        }
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 
     // Appends all records to history for offline spoofing analysis.

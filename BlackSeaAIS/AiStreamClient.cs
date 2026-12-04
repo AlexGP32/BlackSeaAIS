@@ -41,18 +41,28 @@ public class AiStreamClient : IDisposable
     public async Task ReceiveMessagesAsync(DatabaseService db, CancellationToken ct = default)
     {
         var buffer = new byte[8192];
+        using var ms = new MemoryStream();
 
         while (_client.State == WebSocketState.Open && !ct.IsCancellationRequested)
         {
-            var result = await _client.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+            ms.SetLength(0);
+            WebSocketReceiveResult result;
 
-            if (result.MessageType == WebSocketMessageType.Close)
+            do
             {
-                _logger.LogWarning("Server closed WebSocket connection.");
-                break;
-            }
+                result = await _client.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
 
-            var info = Encoding.UTF8.GetString(buffer, 0, result.Count);
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    _logger.LogWarning("Server closed WebSocket connection.");
+                    return;
+                }
+
+                ms.Write(buffer, 0, result.Count);
+            }
+            while (!result.EndOfMessage);
+
+            var info = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
             AisMessage? aisMessage;
 
             try
